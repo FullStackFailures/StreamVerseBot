@@ -109,7 +109,9 @@ from functools import wraps
 from typing import Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
-from flask import Flask, jsonify
+from flask import Flask, jsonify, request
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
 from html import escape as html_escape
 import httpx
 
@@ -745,6 +747,126 @@ stats = _Stats()
 #  FLASK HEALTH SERVER
 # ──────────────────────────────────────────────────────────
 web_app = Flask(__name__)
+
+# Render Free web services spin down after 15 minutes without inbound HTTP.
+# Send our own request only after 5 minutes without real inbound HTTP activity.
+# The private token prevents our self-ping from resetting the inactivity clock.
+_KEEPALIVE_IDLE_SECONDS = 300.0
+_KEEPALIVE_CHECK_INTERVAL_SECONDS = 10.0
+_KEEPALIVE_RETRY_SECONDS = 60.0
+_KEEPALIVE_TIMEOUT_SECONDS = 10.0
+_KEEPALIVE_PATH = "/_internal/keepalive"
+_KEEPALIVE_HEADER = "X-StreamVerse-Internal-Keepalive"
+_KEEPALIVE_TOKEN = secrets.token_urlsafe(32)
+
+_HTTP_ACTIVITY_LOCK = threading.Lock()
+_LAST_EXTERNAL_HTTP_ACTIVITY = time.monotonic()
+_LAST_KEEPALIVE_SUCCESS = 0.0
+_LAST_KEEPALIVE_ATTEMPT = 0.0
+
+
+@web_app.before_request
+def _record_external_http_activity():
+    global _LAST_EXTERNAL_HTTP_ACTIVITY
+    supplied_token = request.headers.get(_KEEPALIVE_HEADER, "")
+    if not secrets.compare_digest(supplied_token, _KEEPALIVE_TOKEN):
+        with _HTTP_ACTIVITY_LOCK:
+            _LAST_EXTERNAL_HTTP_ACTIVITY = time.monotonic()
+
+
+@web_app.route("/_internal/keepalive", methods=["GET"])
+def _internal_keepalive():
+    supplied_token = request.headers.get(_KEEPALIVE_HEADER, "")
+    if not secrets.compare_digest(supplied_token, _KEEPALIVE_TOKEN):
+        return "", 404
+    return "", 204
+
+
+def _render_keepalive_loop(target_url: str) -> None:
+    global _LAST_KEEPALIVE_SUCCESS, _LAST_KEEPALIVE_ATTEMPT
+
+    while True:
+        time.sleep(_KEEPALIVE_CHECK_INTERVAL_SECONDS)
+        now = time.monotonic()
+
+        with _HTTP_ACTIVITY_LOCK:
+            last_activity = max(
+                _LAST_EXTERNAL_HTTP_ACTIVITY,
+                _LAST_KEEPALIVE_SUCCESS,
+            )
+            if now - last_activity < _KEEPALIVE_IDLE_SECONDS:
+                continue
+            if now - _LAST_KEEPALIVE_ATTEMPT < _KEEPALIVE_RETRY_SECONDS:
+                continue
+            _LAST_KEEPALIVE_ATTEMPT = now
+
+        ping_request = Request(
+            target_url,
+            headers={
+                _KEEPALIVE_HEADER: _KEEPALIVE_TOKEN,
+                "User-Agent": "StreamVerseBot-Render-KeepAlive/1.0",
+            },
+            method="GET",
+        )
+
+        try:
+            with urlopen(
+                ping_request,
+                timeout=_KEEPALIVE_TIMEOUT_SECONDS,
+            ) as response:
+                status_code = response.status
+
+            if 200 <= status_code < 300:
+                with _HTTP_ACTIVITY_LOCK:
+                    _LAST_KEEPALIVE_SUCCESS = time.monotonic()
+                log.info(
+                    "[KEEPALIVE] Self-ping successful (HTTP %s); "
+                    "next ping after 5 minutes of HTTP inactivity.",
+                    status_code,
+                )
+            else:
+                log.warning(
+                    "[KEEPALIVE] Self-ping returned unexpected HTTP %s.",
+                    status_code,
+                )
+        except HTTPError as exc:
+            log.warning("[KEEPALIVE] HTTP error during self-ping: %s", exc.code)
+        except (URLError, TimeoutError, OSError) as exc:
+            log.warning("[KEEPALIVE] Self-ping failed: %s", exc)
+        except Exception:
+            log.exception("[KEEPALIVE] Unexpected self-ping error.")
+
+
+def _start_render_keepalive() -> None:
+    if os.getenv("RENDER", "").lower() != "true":
+        log.info("[KEEPALIVE] Disabled outside Render.")
+        return
+
+    external_url = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+    if not external_url:
+        log.warning(
+            "[KEEPALIVE] RENDER_EXTERNAL_URL is missing; self-pinger disabled."
+        )
+        return
+
+    global _LAST_EXTERNAL_HTTP_ACTIVITY
+    global _LAST_KEEPALIVE_SUCCESS, _LAST_KEEPALIVE_ATTEMPT
+    with _HTTP_ACTIVITY_LOCK:
+        _LAST_EXTERNAL_HTTP_ACTIVITY = time.monotonic()
+        _LAST_KEEPALIVE_SUCCESS = 0.0
+        _LAST_KEEPALIVE_ATTEMPT = 0.0
+
+    target_url = f"{external_url}{_KEEPALIVE_PATH}"
+    threading.Thread(
+        target=_render_keepalive_loop,
+        args=(target_url,),
+        daemon=True,
+        name="render-self-keepalive",
+    ).start()
+    log.info(
+        "[KEEPALIVE] Enabled: ping after %s seconds of HTTP inactivity.",
+        int(_KEEPALIVE_IDLE_SECONDS),
+    )
 
 
 @web_app.route("/")
@@ -4568,6 +4690,7 @@ def main() -> None:
         name="flask-health",
     ).start()
     log.info(f"Health server starting on port {CFG.PORT}")
+    _start_render_keepalive()
 
     application = (
         ApplicationBuilder()
