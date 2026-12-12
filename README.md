@@ -1280,6 +1280,42 @@ The archive contains mixed internal version labels:
 
 For operational documentation, this README describes the **actual behavior present in the supplied source code**, rather than treating the older banner strings as the authoritative version number.
 
+## Render Free Self-Keep-Alive (No External Pinger)
+
+The Flask health server includes a built-in keep-alive thread for Render Free web services. This removes the need for UptimeRobot or another external uptime-monitoring service just to keep the web service from idling.
+
+### Behavior
+
+- The feature starts only when Render's `RENDER=true` and `RENDER_EXTERNAL_URL` environment variables are present. Render supplies these automatically; no additional secret or URL needs to be configured.
+- The Flask app records real inbound HTTP activity.
+- After 5 minutes (300 seconds) without real inbound HTTP activity, the background thread sends a GET request to the service's own public Render URL at `/_internal/keepalive`.
+- The internal endpoint requires a random, process-local request header. Its own request is excluded from the inactivity timestamp, so it does not accidentally reset the external-activity clock.
+- The thread checks the idle timer every 10 seconds. Failed requests are logged and retried after a 60-second backoff.
+- The implementation uses Python's standard library and adds no package to `requirements.txt`.
+- The existing public `/` and `/ping` health endpoints remain available.
+
+### Expected logs
+
+On startup:
+
+```text
+[KEEPALIVE] Enabled: ping after 300 seconds of HTTP inactivity.
+```
+
+After a successful self-ping:
+
+```text
+[KEEPALIVE] Self-ping successful (HTTP 204); next ping after 5 minutes of HTTP inactivity.
+```
+
+### Render Free plan limitations
+
+This mechanism only works while the Python process is running. It cannot wake itself after Render has already spun the service down, and it cannot prevent Render from independently restarting a Free instance.
+
+Render grants 750 Free instance-hours per workspace per calendar month. A service kept continuously awake consumes approximately 720 hours in a 30-day month or 744 hours in a 31-day month. All Free services in the same workspace share that allowance. Telegram long-polling updates are not inbound HTTP requests to this Flask service, so Telegram activity alone does not reset Render's HTTP inactivity timer.
+
+No external uptime service is required for this mechanism.
+
 ## Official References
 
 - Telegram Bot API: https://core.telegram.org/bots/api
